@@ -17,6 +17,7 @@ export default Plugin.define({
       status: janitor.status,
       update: async (input: { settings: Settings }) => janitor.update(input.settings),
       run: async input => { await janitor.run(input.jobs, "manual"); return janitor.status() },
+      vacuum: janitor.vacuum,
     })
 
     let timer: ReturnType<typeof setTimeout>

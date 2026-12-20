@@ -1,15 +1,16 @@
 import { statSync } from "node:fs"
-import { defaults, RunResult, Settings, type Job, type Status } from "../contract.ts"
+import { defaults, RunResult, Settings, VacuumRun, type Job, type Status, type Task } from "../contract.ts"
 import { cleanup } from "./cleanup.ts"
 import { jobCounts, openDatabase, type JobInput } from "./db.ts"
-import { acquireLock } from "./lock.ts"
+import { acquireLock, lockActive } from "./lock.ts"
 import { pruneBackups } from "./retention.ts"
 import { trim } from "./trim.ts"
+import { databaseBytes, idleReason, vacuum as runVacuum, type VacuumOptions } from "./vacuum.ts"
 
 export const jobs = ["cleanup", "trim"] as const
-let running: Job | null = null
+let running: Task | null = null
 const hour = 3_600_000
-type Storage = { get(key: string): Promise<unknown>; set(key: string, value: Settings | RunResult): Promise<void> }
+type Storage = { get(key: string): Promise<unknown>; set(key: string, value: Settings | RunResult | VacuumRun): Promise<void> }
 
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -28,12 +29,18 @@ function settingsFrom(value: unknown) {
 export function scheduler(options: Omit<JobInput, "now"> & {
   dataDir: string; lockDir: string; initialSettings: unknown; storage: Storage
   removeSession: (input: { sessionID: string }) => Promise<void>
+  vacuumTiming?: Pick<VacuumOptions, "observationMs" | "sampleMs">
 }) {
   const { storage, lockDir, dataDir, dbPath } = options
   const fallback = settingsFrom(options.initialSettings)
-  const readSettings = async () => Settings.safeParse(await storage.get("settings")).data ?? fallback
-  const readLast = async (job: Job) => RunResult.safeParse(await storage.get(`last.${job}`)).data ?? null
   const log = (error: unknown) => console.error("[session-janitor]", error)
+  const read = async (key: string) => {
+    try { return await storage.get(key) } catch (error) { log(error) }
+  }
+  const readSettings = async () => Settings.safeParse(await read("settings")).data ?? fallback
+  const readLast = async (job: Job) => RunResult.safeParse(await read(`last.${job}`)).data ?? null
+  const readVacuum = async () => VacuumRun.safeParse(await read("last.vacuum")).data ?? null
+  const taskBlocker = () => running ? `${running} is already running` : lockActive(lockDir) ? "another janitor task is running" : null
   const storageStats = (): Status["storage"] => {
     try {
       using db = openDatabase(dbPath, true)
@@ -50,9 +57,15 @@ export function scheduler(options: Omit<JobInput, "now"> & {
       return null
     }
   }
-  const status = async (): Promise<Status> => {
-    const [settings, cleanup, trim] = await Promise.all([readSettings(), readLast("cleanup"), readLast("trim")])
-    return { settings, last: { cleanup, trim }, running, dataDir, database: dbPath, storage: storageStats() }
+  const databaseBlocker = () => {
+    using db = openDatabase(dbPath, true)
+    return idleReason(db)
+  }
+  const status = async (last?: VacuumRun): Promise<Status> => {
+    const [settings, cleanup, trim, lastVacuum] = await Promise.all([readSettings(), readLast("cleanup"), readLast("trim"), last ?? readVacuum()])
+    let blockedBy: string | null
+    try { blockedBy = taskBlocker() ?? databaseBlocker() } catch { blockedBy = "could not check whether the database is idle" }
+    return { settings, last: { cleanup, trim }, vacuum: { last: lastVacuum, blockedBy }, running, dataDir, database: dbPath, storage: storageStats() }
   }
 
   async function run(requested: readonly Job[], trigger: RunResult["trigger"]) {
@@ -97,5 +110,39 @@ export function scheduler(options: Omit<JobInput, "now"> & {
     }
   }
 
-  return { status, run, async update(settings: Settings) { await storage.set("settings", settings); return status() } }
+  async function vacuum() {
+    let release: (() => void) | undefined
+    const at = Date.now()
+    const result: VacuumRun = { at, durationMs: 0, beforeBytes: 0, afterBytes: 0, checkpointPending: false }
+    try {
+      const task = taskBlocker()
+      if (task) throw new Error(task)
+      release = acquireLock(lockDir)
+      if (!release) throw new Error("another janitor task is running")
+      running = "vacuum"
+      result.beforeBytes = result.afterBytes = databaseBytes(dbPath)
+      const reason = databaseBlocker()
+      if (reason) throw new Error(reason)
+      Object.assign(result, await runVacuum({ dbPath, ...options.vacuumTiming }))
+    } catch (error) {
+      result.error = error instanceof Error ? error.message : String(error)
+      if (release) {
+        try { result.afterBytes = databaseBytes(dbPath) } catch { /* Preserve the original error. */ }
+      }
+    } finally {
+      result.durationMs = Date.now() - at
+      try { await storage.set("last.vacuum", result) } catch (error) {
+        log(error)
+        result.error = result.error ? `${result.error}; could not save VACUUM result` : "could not save VACUUM result"
+      } finally {
+        if (release) {
+          running = null
+          try { release() } catch (error) { log(error) }
+        }
+      }
+    }
+    return status(result)
+  }
+
+  return { status: () => status(), run, vacuum, async update(settings: Settings) { await storage.set("settings", settings); return status() } }
 }

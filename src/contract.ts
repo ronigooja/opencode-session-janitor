@@ -60,12 +60,32 @@ export const Storage = z.object({
 })
 export type Storage = z.infer<typeof Storage>
 
+/** Result of one online VACUUM. Sizes include the WAL. */
+export const VacuumRun = z.object({
+  at: z.number(),
+  durationMs: z.number(),
+  beforeBytes: z.number(),
+  afterBytes: z.number(),
+  /** A reader kept the WAL from being truncated; it shrinks after a later checkpoint. */
+  checkpointPending: z.boolean(),
+  error: z.string().optional(),
+})
+export type VacuumRun = z.infer<typeof VacuumRun>
+
+export const Task = z.enum(["cleanup", "trim", "vacuum"])
+export type Task = z.infer<typeof Task>
+
 export const Status = z.object({
   settings: Settings,
   /** Null when the database could not be inspected. */
   storage: Storage.nullable(),
   last: z.object({ cleanup: RunResult.nullable(), trim: RunResult.nullable() }),
-  running: Job.nullable(),
+  vacuum: z.object({
+    last: VacuumRun.nullable(),
+    /** Why VACUUM is not allowed right now (sessions running, a task running, …); null when allowed. */
+    blockedBy: z.string().nullable(),
+  }),
+  running: Task.nullable(),
   dataDir: z.string(),
   database: z.string(),
 })
@@ -77,6 +97,8 @@ export const Definition = Rpc.define({
     status: { input: z.object({}), output: Status },
     update: { input: z.object({ settings: Settings }), output: Status },
     run: { input: z.object({ jobs: z.array(Job).min(1) }), output: Status },
+    /** Online VACUUM, only while no session or task is running. Failure is reported in vacuum.last.error. */
+    vacuum: { input: z.object({}), output: Status },
   },
   events: {},
 }) satisfies Rpc.PortableDefinition

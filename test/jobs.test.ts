@@ -247,6 +247,80 @@ test("status reports free pages and missing WAL, and tolerates a missing databas
   } finally { log.mockRestore() }
 })
 
+function vacuumScheduler(removeSession: (input: { sessionID: string }) => Promise<void> = async () => {}) {
+  const saved = new Map<string, unknown>()
+  const options = {
+    dbPath, backupDir, stateFile, dataDir: dir, lockDir: dir, initialSettings: {}, pauseMs: 0,
+    vacuumTiming: { observationMs: 300, sampleMs: 20 }, removeSession,
+    storage: {
+      async get(key: string) { return saved.get(key) },
+      async set(key: string, value: unknown) { saved.set(key, value) },
+    },
+  }
+  return { first: scheduler(options), second: scheduler(options), saved }
+}
+
+test("VACUUM status reports each idle blocker and a lock owned outside the scheduler", async () => {
+  const { first } = vacuumScheduler()
+  session("activity")
+  expect((await first.status()).vacuum).toEqual({ last: null, blockedBy: null })
+  const fixtures = [
+    ["UPDATE session_v2 SET time_busy=1", "busy", "UPDATE session_v2 SET time_busy=NULL"],
+    ["UPDATE session_v2 SET time_compacting=1", "compacting", "UPDATE session_v2 SET time_compacting=NULL"],
+    ["INSERT INTO session_inbox(id, session_id, type, payload, delivery, enqueued_seq, time_created) VALUES ('i', 'activity', 'x', '{}', 'x', 1, 1)", "queued work", "DELETE FROM session_inbox"],
+    ["INSERT INTO job(notification_id, id, session_id, kind, status, recovery, time_created, time_updated) VALUES ('n', 'j', 'activity', 'x', 'running', '{}', 1, 1)", "background job", "DELETE FROM job"],
+  ]
+  for (const [setup, reason, teardown] of fixtures) {
+    db.exec(setup)
+    expect((await first.status()).vacuum.blockedBy).toContain(reason)
+    db.exec(teardown)
+  }
+  await writeFile(path.join(dir, ".lock"), JSON.stringify({ pid: process.ppid, at: Date.now() }))
+  expect((await first.status()).vacuum.blockedBy).toBe("another janitor task is running")
+})
+
+test("cleanup and VACUUM exclude one another and blocked results are persisted", async () => {
+  session("stale")
+  const entered = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  const { first, second, saved } = vacuumScheduler(async () => {
+    entered.resolve()
+    await finish.promise
+  })
+  const cleanup = first.run(["cleanup"], "manual")
+  try {
+    await entered.promise
+    const rejected = await second.vacuum()
+    expect(rejected.running).toBe("cleanup")
+    expect(rejected.vacuum.last?.error).toBe("cleanup is already running")
+    expect(saved.get("last.vacuum")).toEqual(rejected.vacuum.last)
+  } finally { finish.resolve(); await cleanup }
+
+  const vacuum = second.vacuum()
+  expect((await first.status()).running).toBe("vacuum")
+  expect((await first.status()).vacuum.blockedBy).toBe("vacuum is already running")
+  await first.run(["trim"], "manual")
+  const result = await vacuum
+  expect(result.last.trim).toBeNull()
+  expect(result.running).toBeNull()
+  expect(result.vacuum.last?.error).toBeUndefined()
+  expect(result.vacuum.last?.durationMs).toBeGreaterThanOrEqual(300)
+  expect((await first.status()).vacuum.last).toEqual(result.vacuum.last)
+})
+
+test("VACUUM persists a quiet-check abort", async () => {
+  const { first, saved } = vacuumScheduler()
+  session("idle")
+  const operation = first.vacuum()
+  await Bun.sleep(150)
+  db.exec("UPDATE session_v2 SET time_busy=1")
+  const result = await operation
+  expect(result.running).toBeNull()
+  expect(result.vacuum.blockedBy).toBe("an OpenCode session is busy")
+  expect(result.vacuum.last?.error).toContain("an OpenCode session is busy")
+  expect(saved.get("last.vacuum")).toEqual(result.vacuum.last)
+})
+
 test("cleanup and trim pause only after writing backups", async () => {
   session("cleanup-work")
   session("cleanup-recent", null, now)

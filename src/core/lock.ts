@@ -15,6 +15,24 @@ function unchanged(file: string, identity: { ino: number; dev: number }) {
   return current.ino === identity.ino && current.dev === identity.dev
 }
 
+function active(file: string, modifiedAt: number, now: number) {
+  let owner: { at?: number; pid?: number } = {}
+  try { owner = JSON.parse(readFileSync(file, "utf8")) ?? {} } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+  }
+  return now - (typeof owner.at === "number" ? owner.at : modifiedAt) <= maxAge &&
+    !(Number.isSafeInteger(owner.pid) && owner.pid! > 0 && dead(owner.pid!))
+}
+
+export function lockActive(dir: string, now = Date.now()) {
+  if (held) return true
+  const file = path.join(dir, ".lock")
+  try { return active(file, statSync(file).mtimeMs, now) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    return false
+  }
+}
+
 export function acquireLock(dir: string, now = Date.now()): (() => void) | undefined {
   if (held) return
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -27,11 +45,7 @@ export function acquireLock(dir: string, now = Date.now()): (() => void) | undef
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
       try {
         const identity = statSync(file)
-        const contents = readFileSync(file, "utf8")
-        let owner: { at?: number; pid?: number } = {}
-        try { owner = JSON.parse(contents) ?? {} } catch { /* Use mtime for incomplete lock files. */ }
-        if (now - (typeof owner.at === "number" ? owner.at : identity.mtimeMs) <= maxAge &&
-            !(Number.isSafeInteger(owner.pid) && owner.pid! > 0 && dead(owner.pid!))) return
+        if (active(file, identity.mtimeMs, now)) return
         if (unchanged(file, identity)) unlinkSync(file)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
