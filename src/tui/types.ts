@@ -18,8 +18,8 @@ export const jobs: readonly Job[] = ["cleanup", "trim"]
 export const titles: Record<Job, string> = { cleanup: "Session cleanup", trim: "History trim" }
 export const taskTitles: Record<Task, string> = { ...titles, vacuum: "VACUUM" }
 export const descriptions: Record<Job, string> = {
-  cleanup: "Deletes sessions (with sub-sessions) not updated for the set time. Backs up first.",
-  trim: "Deletes old messages already replaced by a finished compaction, never the active context. Backs up first.",
+  cleanup: "Deletes sessions (with sub-sessions) not updated for the set time. Saves a restorable backup before deleting.",
+  trim: "Deletes old messages already replaced by a finished compaction, never the active context. Saves a restorable backup before deleting.",
 }
 export const settingRows: readonly SettingRowDef[] = [
   { key: "intervalHours", label: { cleanup: "Check every", trim: "Check every" }, unit: "hours" },

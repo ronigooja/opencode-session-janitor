@@ -28,7 +28,7 @@ export function JanitorDialog(props: { ctx: Plugin.Context, api: Api }) {
   })
 
   return (
-    <box padding={1} flexDirection="column">
+    <box paddingTop={1} paddingBottom={1} paddingLeft={3} paddingRight={3} flexDirection="column">
       <Header s={s} />
       <Switch>
         <Match when={s.phase() === "loading"}>
