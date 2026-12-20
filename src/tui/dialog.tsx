@@ -3,7 +3,7 @@ import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import type { Plugin } from "@opencode/plugin/tui"
 import { createState } from "./state.ts"
-import { HelpLine, Header, JobCard } from "./views.tsx"
+import { DiskCard, HelpLine, Header, JobCard } from "./views.tsx"
 import { Keys } from "./ui.tsx"
 import { storageLine, truncateMiddle } from "./format.ts"
 import { jobs, rowID, wideWidth, type Api } from "./types.ts"
@@ -23,6 +23,9 @@ export function JanitorDialog(props: { ctx: Plugin.Context, api: Api }) {
     const c = s.cursor()
     scroll?.scrollChildIntoView(rowID(c.job, c.row))
   })
+  createEffect(() => {
+    if (s.reveal() > 0) scroll?.scrollChildIntoView("janitor-disk")
+  })
 
   return (
     <box padding={1} flexDirection="column">
@@ -41,8 +44,11 @@ export function JanitorDialog(props: { ctx: Plugin.Context, api: Api }) {
         </Match>
         <Match when={s.phase() === "ready"}>
           <scrollbox ref={(element: ScrollBoxRenderable) => { scroll = element }} height={listHeight()} contentOptions={{ minHeight: 0 }}>
-            <box flexDirection={wide() ? "row" : "column"} gap={wide() ? 2 : 1} paddingTop={1}>
-              {jobs.map((job) => <JobCard s={s} job={job} wide={wide()} />)}
+            <box flexDirection="column" paddingTop={1}>
+              <box flexDirection={wide() ? "row" : "column"} gap={wide() ? 2 : 1}>
+                {jobs.map((job) => <JobCard s={s} job={job} wide={wide()} />)}
+              </box>
+              <DiskCard s={s} />
             </box>
           </scrollbox>
           <box minHeight={1} paddingTop={1}>

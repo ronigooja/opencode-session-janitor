@@ -11,6 +11,7 @@ export default Plugin.define({
       status: (input) => rpc.status(input),
       update: (input) => rpc.update(input),
       run: (input) => rpc.run(input),
+      vacuum: (input) => rpc.vacuum(input),
     }
 
     function open() {

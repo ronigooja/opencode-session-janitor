@@ -1,4 +1,4 @@
-import { defaults, type Job, type RunResult, type Settings, type Storage } from "../contract.ts"
+import { defaults, type Job, type RunResult, type Settings, type Storage, type VacuumRun } from "../contract.ts"
 import type { Cursor, FieldKey } from "./types.ts"
 import { fieldKeys, jobs } from "./types.ts"
 
@@ -148,27 +148,6 @@ export function triggerLine(r: RunResult): string {
   return `${r.trigger === "manual" ? "Manual run" : "Scheduled run"} · took ${formatDuration(r.durationMs)}`
 }
 
-const KiB = 1024
-const MiB = 1024 * KiB
-const GiB = 1024 * MiB
-
-export function formatBytes(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0 B"
-  if (n < KiB) return `${Math.round(n)} B`
-  if (n < MiB) return `${(n / KiB).toFixed(1)} KiB`
-  if (n < GiB) return `${(n / MiB).toFixed(1)} MiB`
-  return `${(n / GiB).toFixed(2)} GiB`
-}
-
-export const vacuumThreshold = 64 * MiB
-
-export function storageLine(storage: Storage | null): { text: string, hint?: string } {
-  if (storage === null) return { text: "Disk      unavailable" }
-  const text = `Disk      ${formatBytes(storage.fileBytes)} database · ${formatBytes(storage.walBytes)} WAL · ${formatBytes(storage.reclaimableBytes)} reclaimable`
-  if (storage.reclaimableBytes >= vacuumThreshold) return { text, hint: " · stop OpenCode and run VACUUM to reclaim" }
-  return { text }
-}
-
 export function errorMessage(e: unknown): string {
   const text = (e instanceof Error ? e.message : String(e)).replace(/\s+/g, " ").trim()
   return text || "Unknown error"
@@ -218,11 +197,93 @@ export function confirmMessage(kind: "discard" | "run", job?: Job): string {
   return ""
 }
 
+const KiB = 1024
+const MiB = 1024 * KiB
+const GiB = 1024 * MiB
+
+export function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B"
+  if (n < KiB) return `${Math.round(n)} B`
+  if (n < MiB) return `${(n / KiB).toFixed(1)} KiB`
+  if (n < GiB) return `${(n / MiB).toFixed(1)} MiB`
+  return `${(n / GiB).toFixed(2)} GiB`
+}
+
+export const vacuumThreshold = 64 * MiB
+
+export function storageLine(storage: Storage | null): { text: string, hint?: string } {
+  if (storage === null) return { text: "Disk      unavailable" }
+  const text = `Disk      ${formatBytes(storage.fileBytes)} database · ${formatBytes(storage.walBytes)} WAL · ${formatBytes(storage.reclaimableBytes)} reclaimable`
+  if (storage.reclaimableBytes >= vacuumThreshold) return { text, hint: " · press V to run VACUUM" }
+  return { text }
+}
+
+export function vacuumReclaimed(run: VacuumRun): number {
+  return run.error ? 0 : Math.max(0, run.beforeBytes - run.afterBytes)
+}
+
+export function vacuumSizesLine(run: VacuumRun): string | null {
+  if (run.error) return null
+  const before = formatBytes(run.beforeBytes)
+  const after = formatBytes(run.afterBytes)
+  const reclaimed = vacuumReclaimed(run)
+  return reclaimed > 0
+    ? `${before} → ${after} · reclaimed ${formatBytes(reclaimed)}`
+    : `${before} → ${after} · nothing reclaimed`
+}
+
+export function vacuumErrorText(raw: string): string {
+  const text = shortError(raw, 300).replace(/need at least (\d+) bytes/, (_, n: string) => `need at least ${formatBytes(Number(n))}`)
+  const withPeriod = (value: string) => (value.endsWith(".") ? value : `${value}.`)
+  if (text.startsWith("checking: ")) {
+    const rest = text.slice("checking: ".length).replace(/\.$/, "")
+    return `VACUUM stopped before compacting: ${rest}. Nothing was changed.`
+  }
+  if (text.startsWith("vacuuming: ")) return `VACUUM failed while compacting: ${withPeriod(text.slice("vacuuming: ".length))}`
+  return `VACUUM failed: ${withPeriod(text)}`
+}
+
+export function vacuumToast(run: VacuumRun): { message: string, variant: "success" | "error" } {
+  if (run.error) return { message: vacuumErrorText(run.error), variant: "error" }
+  const reclaimed = vacuumReclaimed(run)
+  const note = run.checkpointPending ? " The WAL will shrink after a later checkpoint." : ""
+  if (reclaimed > 0) {
+    return {
+      message: `VACUUM reclaimed ${formatBytes(reclaimed)} (${formatBytes(run.beforeBytes)} → ${formatBytes(run.afterBytes)}).${note}`,
+      variant: "success",
+    }
+  }
+  return { message: `VACUUM finished; nothing to reclaim.${note}`, variant: "success" }
+}
+
+export function vacuumStage(elapsedMs: number): "checking" | "compacting" {
+  return Number.isFinite(elapsedMs) && elapsedMs >= 10_000 ? "compacting" : "checking"
+}
+
+export function vacuumProgress(elapsedMs: number): string {
+  const e = Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0)
+  const glyph = "◐◓◑◒"[Math.floor(e / 500) % 4]
+  if (vacuumStage(e) === "checking") return `${glyph} Checking for 10 s of inactivity… ${Math.floor(e / 1000)} s`
+  return `${glyph} Compacting… ${Math.floor((e - 10_000) / 1000)} s`
+}
+
+export function vacuumBlockedLine(reason: string): string {
+  const text = reason.replace(/\s+/g, " ").trim().replace(/\.$/, "")
+  return text ? `Not available now: ${text}.` : "Not available now."
+}
+
+export function vacuumConfirmMessage(storage: Storage | null): string {
+  const base = "Run VACUUM now? OpenCode stays running. First it needs 10 s with no OpenCode activity, and it stops automatically if anything writes to the database. A write arriving in the final moment may be delayed or fail."
+  if (storage === null) return `${base} Takes 15 s or more. Enter to start, Esc to cancel.`
+  return `${base} Takes 15 s or more and needs ${formatBytes(2 * (storage.fileBytes + storage.walBytes))} of free disk space. Enter to start, Esc to cancel.`
+}
+
 export type HintInput = {
   phase: "loading" | "error" | "ready"
   confirming: boolean
   editing: boolean
   saving: boolean
+  vacuuming: boolean
   wide: boolean
   dirty: boolean
   row: number
@@ -240,7 +301,11 @@ export function hintsFor(input: HintInput): [string, string][] {
     : [["↑↓", "move"], ["Enter", "edit"]]
   if (pinned) hints.push(["O", "off"])
   if (input.wide) hints.push(["D", "default"])
-  hints.push(["R", "run"])
+  if (input.vacuuming) {
+    hints.push(["Esc", "close"])
+    return hints
+  }
+  hints.push(["R", "run"], ["V", "vacuum"])
   if (input.dirty) hints.push(["Ctrl+S", "save"])
   if (input.wide) hints.push(["Ctrl+R", "refresh"])
   hints.push(["Esc", "close"])

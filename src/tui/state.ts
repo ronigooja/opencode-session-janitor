@@ -1,11 +1,11 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import type { Plugin } from "@opencode/plugin/tui"
 import type { InputRenderable } from "@opentui/core"
-import { getField, isFieldDirty, defaultFor, errorMessage, hintsFor, moveCursor, parseSetting, runToast, sameSettings, setField, switchJob, toggleOff } from "./format.ts"
-import { editMode, fieldKeys, jobs, titles, type Api, type Cursor, type FieldKey, type Phase, type Theme } from "./types.ts"
-import type { Job, Settings, Status } from "../contract.ts"
+import { getField, isFieldDirty, defaultFor, errorMessage, hintsFor, moveCursor, parseSetting, runToast, sameSettings, setField, switchJob, toggleOff, vacuumToast } from "./format.ts"
+import { editMode, fieldKeys, jobs, taskTitles, titles, type Api, type Cursor, type FieldKey, type Phase, type Theme } from "./types.ts"
+import type { Job, Settings, Status, Task } from "../contract.ts"
 
-type Confirm = { kind: "discard" } | { kind: "run", job: Job }
+type Confirm = { kind: "discard" } | { kind: "run", job: Job } | { kind: "vacuum" }
 type Toast = "info" | "success" | "warning" | "error"
 
 export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) {
@@ -19,9 +19,12 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
   const [buffer, setBuffer] = createSignal("")
   const [confirming, setConfirming] = createSignal<Confirm>()
   const [saving, setSaving] = createSignal(false)
-  const [pending, setPending] = createSignal<Job>()
+  const [pending, setPending] = createSignal<Task>()
   const [polling, setPolling] = createSignal(true)
   const [now, setNow] = createSignal(Date.now())
+  const [vacuumStartedAt, setVacuumStartedAt] = createSignal<number>()
+  const [vacuumTick, setVacuumTick] = createSignal(Date.now())
+  const [reveal, setReveal] = createSignal(0)
   const refs: { input?: InputRenderable } = {}
   let disposed = false
   let failures = 0
@@ -31,8 +34,15 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
     const d = draft()
     return s !== undefined && d !== undefined && !sameSettings(s.settings, d)
   })
-  const running = createMemo<Job | undefined>(() => status()?.running ?? undefined)
+  const running = createMemo<Task | undefined>(() => status()?.running ?? undefined)
   const busy = createMemo(() => running() !== undefined || pending() !== undefined)
+  const vacuumBusy = createMemo(() => pending() === "vacuum" || running() === "vacuum")
+  const blockedBy = createMemo(() => status()?.vacuum.blockedBy ?? null)
+  const canVacuum = createMemo(() => phase() === "ready" && !busy() && status()?.storage != null && blockedBy() === null)
+  const vacuumElapsed = createMemo(() => {
+    const start = vacuumStartedAt()
+    return start === undefined ? 0 : Math.max(0, vacuumTick() - start)
+  })
   const field = (): FieldKey => fieldKeys[cursor().row]!
   const editError = createMemo(() => {
     if (!editing()) return undefined
@@ -42,7 +52,7 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
   const badge = createMemo(() => {
     if (saving()) return "Saving…"
     const job = running() ?? pending()
-    if (job) return `Running ${titles[job]}…`
+    if (job) return `Running ${taskTitles[job]}…`
     if (dirty()) return "● Unsaved changes"
     return ""
   })
@@ -51,6 +61,7 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
     confirming: confirming() !== undefined,
     editing: editing(),
     saving: saving(),
+    vacuuming: vacuumBusy(),
     wide: wide(),
     dirty: dirty(),
     row: cursor().row,
@@ -123,6 +134,10 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
 
   async function save() {
     if (saving()) return
+    if (vacuumBusy()) {
+      toast("Wait for VACUUM to finish before saving.", "warning")
+      return
+    }
     if (!dirty()) {
       toast("Nothing to save.", "info")
       return
@@ -160,16 +175,84 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
     }
   }
 
+  async function execVacuum() {
+    const startedAt = Date.now()
+    setPending("vacuum")
+    setVacuumTick(startedAt)
+    setVacuumStartedAt(startedAt)
+    try {
+      const next = await api.vacuum({})
+      if (!disposed) receive(next)
+      const last = next.vacuum.last
+      if (last && last.at >= startedAt - 1000) {
+        const t = vacuumToast(last)
+        toast(t.message, t.variant)
+      } else {
+        toast("VACUUM finished.", "info")
+      }
+    } catch (error) {
+      toast(`VACUUM failed: ${errorMessage(error)}`, "error")
+      if (!disposed) await refresh()
+    } finally {
+      if (!disposed) {
+        setPending(undefined)
+        setVacuumStartedAt(undefined)
+      }
+    }
+  }
+
   function requestRun(job: Job) {
     if (dirty()) {
       toast("Save your changes first (Ctrl+S). Runs use saved settings.", "warning")
       return
     }
     if (busy()) {
-      toast("A janitor job is already running.", "info")
+      toast(vacuumBusy() ? "VACUUM is running." : "A janitor job is already running.", "info")
       return
     }
     setConfirming({ kind: "run", job })
+  }
+
+  async function requestVacuum() {
+    if (phase() !== "ready" || editing() || saving() || confirming() !== undefined) return
+    setReveal(reveal() + 1)
+    const refused = () => {
+      if (vacuumBusy()) {
+        toast("VACUUM is running.", "info")
+        return true
+      }
+      if (busy()) {
+        toast("A janitor job is already running.", "info")
+        return true
+      }
+      return false
+    }
+    if (refused()) return
+    let next: Status
+    try {
+      next = await api.status({})
+    } catch (error) {
+      toast(errorMessage(error), "error")
+      return
+    }
+    if (disposed) return
+    receive(next)
+    if (refused()) return
+    if (status()?.storage == null) {
+      toast("Database size could not be read.", "warning")
+      return
+    }
+    const reason = blockedBy()
+    if (reason !== null) {
+      toast(`VACUUM unavailable: ${reason.trim().replace(/\.$/, "")}.`, "warning")
+      return
+    }
+    setConfirming({ kind: "vacuum" })
+  }
+
+  function pressVacuum() {
+    if (phase() !== "ready" || editing() || saving() || confirming() !== undefined) return
+    void requestVacuum()
   }
 
   function confirmYes() {
@@ -177,6 +260,7 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
     setConfirming(undefined)
     if (!choice) return
     if (choice.kind === "discard") ctx.ui.dialog.clear()
+    else if (choice.kind === "vacuum") void execVacuum()
     else void execRun(choice.job)
   }
 
@@ -284,6 +368,7 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
       { bind: "d", run: resetCursorRow },
       { bind: "ctrl+s", run: () => void save() },
       { bind: "r", run: () => requestRun(cursor().job) },
+      { bind: "v", run: () => void requestVacuum() },
       { bind: "ctrl+r", run: refreshNow },
       { bind: "escape", run: escape },
     ],
@@ -333,6 +418,19 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
     onCleanup(() => clearInterval(timer))
   })
 
+  const blockedPolling = createMemo(() => polling() && phase() === "ready" && blockedBy() !== null && !busy())
+  createEffect(() => {
+    if (!blockedPolling()) return
+    const timer = setInterval(() => void poll(), 5000)
+    onCleanup(() => clearInterval(timer))
+  })
+
+  createEffect(() => {
+    if (vacuumStartedAt() === undefined) return
+    const timer = setInterval(() => setVacuumTick(Date.now()), 500)
+    onCleanup(() => clearInterval(timer))
+  })
+
   const clock = setInterval(() => setNow(Date.now()), 30_000)
   onCleanup(() => {
     disposed = true
@@ -342,7 +440,8 @@ export function createState(ctx: Plugin.Context, api: Api, wide: () => boolean) 
   return {
     theme, refs, phase, loadError, status, draft, cursor, editing, buffer, confirming, saving, pending,
     dirty, running, busy, now, hints, editError, badge, field,
-    rowDirty, rowValue, load, pressRow, pressRun, pressBadge, save, refreshNow, escape,
+    vacuumBusy, canVacuum, vacuumElapsed, reveal, blockedBy,
+    rowDirty, rowValue, load, pressRow, pressRun, pressBadge, pressVacuum, requestVacuum, save, refreshNow, escape,
     beginEdit, cancelEdit, acceptAndSave, setBuffer, setConfirming, confirmYes,
   }
 }

@@ -1,7 +1,7 @@
 import { Show, For, untrack } from "solid-js"
 import { TextAttributes, type InputRenderable } from "@opentui/core"
-import type { Job, RunResult } from "../contract.ts"
-import { backupsLine, confirmMessage, countsLine, formatValue, formatWhen, helpText, shortError, triggerLine } from "./format.ts"
+import type { Job, RunResult, VacuumRun } from "../contract.ts"
+import { backupsLine, confirmMessage, countsLine, formatDuration, formatValue, formatWhen, helpText, shortError, triggerLine, vacuumBlockedLine, vacuumConfirmMessage, vacuumErrorText, vacuumProgress, vacuumSizesLine, vacuumThreshold } from "./format.ts"
 import { descriptions, rowID, settingRows, titles } from "./types.ts"
 import type { State } from "./state.ts"
 
@@ -134,6 +134,7 @@ export function HelpLine(props: { s: State }) {
     const confirm = s.confirming()
     if (confirm?.kind === "discard") return { text: confirmMessage("discard"), color: theme.hue.accent[500] }
     if (confirm?.kind === "run") return { text: confirmMessage("run", confirm.job), color: theme.hue.accent[500] }
+    if (confirm?.kind === "vacuum") return { text: vacuumConfirmMessage(s.status()?.storage ?? null), color: theme.hue.accent[500] }
     if (s.editing()) {
       const error = s.editError()
       if (error) return { text: error, color: theme.text.feedback.error.base }
@@ -143,4 +144,104 @@ export function HelpLine(props: { s: State }) {
     return { text: helpText(s.cursor().job, s.cursor().row, value), color: theme.text.muted }
   }
   return <text fg={message().color} wrapMode="word">{message().text}</text>
+}
+
+export function DiskCard(props: { s: State }) {
+  const s = props.s
+  const theme = s.theme
+  return (
+    <box id="janitor-disk" flexDirection="column" paddingTop={1}>
+      <box flexDirection="row" gap={2}>
+        <text fg={theme.text.base} attributes={TextAttributes.BOLD} wrapMode="none">Disk space</text>
+        <Show when={s.vacuumBusy()}>
+          <text fg={theme.hue.accent[500]} wrapMode="none">● vacuuming…</text>
+        </Show>
+        <box flexGrow={1} flexDirection="row" justifyContent="flex-end">
+          <text fg={s.canVacuum() ? theme.hue.accent[500] : theme.text.muted} wrapMode="none" onMouseUp={(event) => {
+            event.stopPropagation()
+            s.pressVacuum()
+          }}>[ VACUUM ]</text>
+        </box>
+      </box>
+      <text fg={theme.text.muted} wrapMode="word">Rewrites the database file to give unused space back to the disk. OpenCode stays running.</text>
+      <StatusLine s={s} />
+      <box height={1} />
+      <LastVacuum s={s} />
+    </box>
+  )
+}
+
+function StatusLine(props: { s: State }) {
+  const s = props.s
+  const theme = s.theme
+  const line = () => {
+    const status = s.status()
+    if (s.pending() === "vacuum") return { text: vacuumProgress(s.vacuumElapsed()), color: theme.hue.accent[500], second: undefined }
+    if (status?.running === "vacuum") return { text: "VACUUM is running…", color: theme.hue.accent[500], second: undefined }
+    const jobRunning = (status?.running === "cleanup" || status?.running === "trim") || (s.pending() === "cleanup" || s.pending() === "trim")
+    if (jobRunning) {
+      return { text: "Not available now: a janitor job is running.", color: theme.text.muted, second: undefined }
+    }
+    const reason = status?.vacuum.blockedBy
+    if (reason !== null && reason !== undefined) {
+      return {
+        text: vacuumBlockedLine(reason),
+        color: theme.hue.accent[500],
+        second: "Stop all OpenCode sessions, including replies being generated in this one, then press Ctrl+R to check again.",
+      }
+    }
+    if (!status || status.storage === null) return { text: "Database size could not be read.", color: theme.text.muted, second: undefined }
+    const small = status.storage.reclaimableBytes < vacuumThreshold
+    return {
+      text: small ? "Ready. Press V to compact the database. Little to reclaim right now." : "Ready. Press V to compact the database.",
+      color: theme.text.muted,
+      second: undefined,
+    }
+  }
+  return (
+    <box flexDirection="column">
+      <text fg={line().color} wrapMode="word">{line().text}</text>
+      <Show when={line().second}>
+        {(second) => <text fg={theme.text.muted} wrapMode="word">{second()}</text>}
+      </Show>
+    </box>
+  )
+}
+
+function LastVacuum(props: { s: State }) {
+  const s = props.s
+  const theme = s.theme
+  return (
+    <box flexDirection="column">
+      <text fg={theme.text.muted} attributes={TextAttributes.BOLD} wrapMode="none">Last VACUUM</text>
+      <Show when={s.status()?.vacuum.last} fallback={<text fg={theme.text.muted} wrapMode="word">Never run</text>}>
+        {(run) => <VacuumLines s={s} run={run()} />}
+      </Show>
+    </box>
+  )
+}
+
+function VacuumLines(props: { s: State, run: VacuumRun }) {
+  const s = props.s
+  const theme = s.theme
+  const failed = () => Boolean(props.run.error)
+  const sizes = () => vacuumSizesLine(props.run)
+  return (
+    <box flexDirection="column">
+      <text wrapMode="word">
+        <span style={{ fg: failed() ? theme.text.feedback.error.base : theme.text.feedback.success.base }}>{failed() ? "✕ Failed" : "✓ Succeeded"}</span>
+        <span style={{ fg: theme.text.muted }}>{`  ${formatWhen(props.run.at, s.now())}`}</span>
+      </text>
+      <text fg={theme.text.muted} wrapMode="word">{`Took ${formatDuration(props.run.durationMs)}`}</text>
+      <Show when={!failed() && sizes()}>
+        {(line) => <text fg={theme.text.muted} wrapMode="word">{line()}</text>}
+      </Show>
+      <Show when={!failed() && props.run.checkpointPending}>
+        <text fg={theme.hue.accent[500]} wrapMode="word">The WAL is still held by an open reader; the file shrinks after a later checkpoint.</text>
+      </Show>
+      <Show when={failed()}>
+        <text fg={theme.text.feedback.error.base} wrapMode="word">{vacuumErrorText(props.run.error ?? "")}</text>
+      </Show>
+    </box>
+  )
 }

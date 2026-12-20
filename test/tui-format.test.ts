@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { defaults, type RunResult, type Settings } from "../src/contract.ts"
+import { defaults, type RunResult, type Settings, type VacuumRun } from "../src/contract.ts"
 import {
   backupsLine, confirmMessage, countsLine, defaultFor, errorMessage, formatBytes, formatCount, formatDateTime, formatDuration,
   formatValue, formatWhen, getField, helpText, hintsFor, isFieldDirty, moveCursor, parseSetting, plural, relativeTime,
   runToast, sameSettings, setField, shortError, storageLine, switchJob, toggleOff, triggerLine, truncateMiddle,
+  vacuumBlockedLine, vacuumConfirmMessage, vacuumErrorText, vacuumProgress, vacuumReclaimed, vacuumSizesLine, vacuumStage, vacuumToast,
 } from "../src/tui/format.ts"
 
 const base = (): Settings => structuredClone(defaults)
@@ -245,9 +246,82 @@ describe("storage", () => {
     const at = { fileBytes: 1024, walBytes: 0, reclaimableBytes: 64 * MiB, checkedAt: 0 }
     expect(storageLine(at)).toEqual({
       text: "Disk      1.0 KiB database · 0 B WAL · 64.0 MiB reclaimable",
-      hint: " · stop OpenCode and run VACUUM to reclaim",
+      hint: " · press V to run VACUUM",
     })
     expect(storageLine({ ...at, reclaimableBytes: 64 * MiB - 1 }).hint).toBeUndefined()
+  })
+})
+
+describe("vacuum helpers", () => {
+  const G = 1073741824
+  const M = 1048576
+  const run: VacuumRun = { at: 0, durationMs: 15200, beforeBytes: 1.5 * G, afterBytes: G, checkpointPending: false }
+  test("vacuumReclaimed", () => {
+    expect(vacuumReclaimed(run)).toBe(536870912)
+    expect(vacuumReclaimed({ ...run, afterBytes: 2 * G })).toBe(0)
+    expect(vacuumReclaimed({ ...run, error: "x" })).toBe(0)
+  })
+  test("vacuumSizesLine", () => {
+    expect(vacuumSizesLine(run)).toBe("1.50 GiB → 1.00 GiB · reclaimed 512.0 MiB")
+    expect(vacuumSizesLine({ ...run, afterBytes: 1.5 * G })).toBe("1.50 GiB → 1.50 GiB · nothing reclaimed")
+    expect(vacuumSizesLine({ ...run, error: "x" })).toBeNull()
+  })
+  test("vacuumErrorText", () => {
+    expect(vacuumErrorText("checking: database writes detected during the 10 s quiet check")).toBe(
+      "VACUUM stopped before compacting: database writes detected during the 10 s quiet check. Nothing was changed.",
+    )
+    expect(vacuumErrorText("checking: an OpenCode session is busy")).toBe(
+      "VACUUM stopped before compacting: an OpenCode session is busy. Nothing was changed.",
+    )
+    expect(vacuumErrorText("checking: insufficient free space: need at least 2684354560 bytes")).toBe(
+      "VACUUM stopped before compacting: insufficient free space: need at least 2.50 GiB. Nothing was changed.",
+    )
+    expect(vacuumErrorText("vacuuming: database or disk is full")).toBe("VACUUM failed while compacting: database or disk is full.")
+    expect(vacuumErrorText("vacuuming: done.")).toBe("VACUUM failed while compacting: done.")
+    expect(vacuumErrorText("boom\n  twice")).toBe("VACUUM failed: boom twice.")
+  })
+  test("vacuumToast", () => {
+    expect(vacuumToast(run)).toEqual({ message: "VACUUM reclaimed 512.0 MiB (1.50 GiB → 1.00 GiB).", variant: "success" })
+    expect(vacuumToast({ ...run, checkpointPending: true }).message).toMatch(/ The WAL will shrink after a later checkpoint\.$/)
+    expect(vacuumToast({ ...run, afterBytes: 1.5 * G })).toEqual({ message: "VACUUM finished; nothing to reclaim.", variant: "success" })
+    expect(vacuumToast({ ...run, error: "checking: x" })).toEqual({
+      message: "VACUUM stopped before compacting: x. Nothing was changed.",
+      variant: "error",
+    })
+  })
+  test("vacuumStage", () => {
+    expect(vacuumStage(0)).toBe("checking")
+    expect(vacuumStage(9999)).toBe("checking")
+    expect(vacuumStage(10000)).toBe("compacting")
+    expect(vacuumStage(15000)).toBe("compacting")
+    expect(vacuumStage(-5)).toBe("checking")
+    expect(vacuumStage(Number.NaN)).toBe("checking")
+  })
+  test("vacuumProgress", () => {
+    expect(vacuumProgress(0)).toBe("◐ Checking for 10 s of inactivity… 0 s")
+    expect(vacuumProgress(4600)).toBe("◓ Checking for 10 s of inactivity… 4 s")
+    expect(vacuumProgress(500)).toBe("◓ Checking for 10 s of inactivity… 0 s")
+    expect(vacuumProgress(13000)).toBe("◑ Compacting… 3 s")
+    expect(vacuumProgress(Number.NaN)).toBe("◐ Checking for 10 s of inactivity… 0 s")
+  })
+  test("vacuumBlockedLine", () => {
+    expect(vacuumBlockedLine("an OpenCode session is busy")).toBe("Not available now: an OpenCode session is busy.")
+    expect(vacuumBlockedLine("an OpenCode session is busy.")).toBe("Not available now: an OpenCode session is busy.")
+    expect(vacuumBlockedLine("  ")).toBe("Not available now.")
+  })
+  test("vacuumConfirmMessage", () => {
+    const base = "Run VACUUM now? OpenCode stays running. First it needs 10 s with no OpenCode activity, and it stops automatically if anything writes to the database. A write arriving in the final moment may be delayed or fail."
+    const withStorage = vacuumConfirmMessage({ fileBytes: 1.5 * G, walBytes: 0, reclaimableBytes: 0, checkedAt: 0 })
+    expect(withStorage).toBe(`${base} Takes 15 s or more and needs 3.00 GiB of free disk space. Enter to start, Esc to cancel.`)
+    expect(vacuumConfirmMessage(null)).toBe(`${base} Takes 15 s or more. Enter to start, Esc to cancel.`)
+    for (const text of ["OpenCode stays running", "10 s with no OpenCode activity", "stops automatically", "delayed or fail"]) {
+      expect(withStorage).toContain(text)
+    }
+  })
+  test("storageLine VACUUM hint threshold and null", () => {
+    expect(storageLine({ fileBytes: 1, walBytes: 0, reclaimableBytes: 64 * M, checkedAt: 0 }).hint).toBe(" · press V to run VACUUM")
+    expect(storageLine({ fileBytes: 1, walBytes: 0, reclaimableBytes: 64 * M - 1, checkedAt: 0 }).hint).toBeUndefined()
+    expect(storageLine(null)).toEqual({ text: "Disk      unavailable" })
   })
 })
 
@@ -270,27 +344,35 @@ describe("help and hints", () => {
     expect(confirmMessage("run", "cleanup")).toBe("Run Session cleanup now? Idle sessions are backed up, then deleted. Enter to run, Esc to cancel.")
     expect(confirmMessage("run", "trim")).toBe("Run History trim now? Old compacted messages are backed up, then deleted. Enter to run, Esc to cancel.")
   })
-  const browse = { phase: "ready" as const, confirming: false, editing: false, saving: false, dirty: false }
-  test("hintsFor browse wide, clean, row 0", () => {
+  const browse = { phase: "ready" as const, confirming: false, editing: false, saving: false, vacuuming: false, dirty: false }
+  test("hintsFor browse wide, clean, row 0 includes V after R", () => {
     expect(hintsFor({ ...browse, wide: true, row: 0 })).toEqual([
-      ["↑↓", "move"], ["←→", "job"], ["Enter", "edit"], ["D", "default"], ["R", "run"], ["Ctrl+R", "refresh"], ["Esc", "close"],
+      ["↑↓", "move"], ["←→", "job"], ["Enter", "edit"], ["D", "default"], ["R", "run"], ["V", "vacuum"], ["Ctrl+R", "refresh"], ["Esc", "close"],
     ])
   })
   test("hintsFor browse wide, dirty, row 3 includes off and save", () => {
     expect(hintsFor({ ...browse, wide: true, dirty: true, row: 3 })).toEqual([
-      ["↑↓", "move"], ["←→", "job"], ["Enter", "edit"], ["O", "off"], ["D", "default"], ["R", "run"], ["Ctrl+S", "save"], ["Ctrl+R", "refresh"], ["Esc", "close"],
+      ["↑↓", "move"], ["←→", "job"], ["Enter", "edit"], ["O", "off"], ["D", "default"], ["R", "run"], ["V", "vacuum"], ["Ctrl+S", "save"], ["Ctrl+R", "refresh"], ["Esc", "close"],
     ])
   })
-  test("hintsFor browse narrow", () => {
+  test("hintsFor browse narrow includes V after R", () => {
     expect(hintsFor({ ...browse, wide: false, dirty: false, row: 0 })).toEqual([
-      ["↑↓", "move"], ["Enter", "edit"], ["R", "run"], ["Esc", "close"],
+      ["↑↓", "move"], ["Enter", "edit"], ["R", "run"], ["V", "vacuum"], ["Esc", "close"],
     ])
     expect(hintsFor({ ...browse, wide: false, dirty: true, row: 4 })).toEqual([
-      ["↑↓", "move"], ["Enter", "edit"], ["O", "off"], ["R", "run"], ["Ctrl+S", "save"], ["Esc", "close"],
+      ["↑↓", "move"], ["Enter", "edit"], ["O", "off"], ["R", "run"], ["V", "vacuum"], ["Ctrl+S", "save"], ["Esc", "close"],
+    ])
+  })
+  test("hintsFor vacuuming omits R, V, Ctrl+S, Ctrl+R", () => {
+    expect(hintsFor({ ...browse, wide: true, dirty: true, row: 3, vacuuming: true })).toEqual([
+      ["↑↓", "move"], ["←→", "job"], ["Enter", "edit"], ["O", "off"], ["D", "default"], ["Esc", "close"],
+    ])
+    expect(hintsFor({ ...browse, wide: false, dirty: true, row: 0, vacuuming: true })).toEqual([
+      ["↑↓", "move"], ["Enter", "edit"], ["Esc", "close"],
     ])
   })
   test("hintsFor other states", () => {
-    const base2 = { phase: "ready" as const, wide: true, dirty: false, row: 0, confirming: false, editing: false, saving: false }
+    const base2 = { phase: "ready" as const, wide: true, dirty: false, row: 0, confirming: false, editing: false, saving: false, vacuuming: false }
     expect(hintsFor({ ...base2, phase: "loading" })).toEqual([["Esc", "close"]])
     expect(hintsFor({ ...base2, phase: "error" })).toEqual([["Enter", "retry"], ["Esc", "close"]])
     expect(hintsFor({ ...base2, confirming: true })).toEqual([["Enter", "confirm"], ["Esc", "cancel"]])
