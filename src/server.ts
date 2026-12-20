@@ -11,6 +11,7 @@ export default Plugin.define({
       dataDir: dataDirectory(options), dbPath: databasePath(options), backupDir: backupPath(options),
       stateFile: statePath(options), lockDir: pluginDirectory(options), initialSettings: options.settings,
       storage: ctx.storage, removeSession: input => ctx.session.remove(input),
+      pauseMs: typeof options.pauseMs === "number" && Number.isFinite(options.pauseMs) && options.pauseMs >= 0 ? options.pauseMs : undefined,
     })
     const registration = await ctx.rpc.register(Definition, {
       status: janitor.status,

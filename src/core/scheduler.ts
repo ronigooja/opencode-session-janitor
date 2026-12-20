@@ -1,6 +1,7 @@
+import { statSync } from "node:fs"
 import { defaults, RunResult, Settings, type Job, type Status } from "../contract.ts"
 import { cleanup } from "./cleanup.ts"
-import { jobCounts, type JobInput } from "./db.ts"
+import { jobCounts, openDatabase, type JobInput } from "./db.ts"
 import { acquireLock } from "./lock.ts"
 import { pruneBackups } from "./retention.ts"
 import { trim } from "./trim.ts"
@@ -32,12 +33,28 @@ export function scheduler(options: Omit<JobInput, "now"> & {
   const fallback = settingsFrom(options.initialSettings)
   const readSettings = async () => Settings.safeParse(await storage.get("settings")).data ?? fallback
   const readLast = async (job: Job) => RunResult.safeParse(await storage.get(`last.${job}`)).data ?? null
+  const log = (error: unknown) => console.error("[session-janitor]", error)
+  const storageStats = (): Status["storage"] => {
+    try {
+      using db = openDatabase(dbPath, true)
+      const freelist = db.query<{ freelist_count: number }, []>("PRAGMA freelist_count").get()!.freelist_count
+      const pageSize = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size
+      const fileBytes = statSync(dbPath).size
+      let walBytes = 0
+      try { walBytes = statSync(`${dbPath}-wal`).size } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      }
+      return { fileBytes, walBytes, reclaimableBytes: freelist * pageSize, checkedAt: Date.now() }
+    } catch (error) {
+      log(error)
+      return null
+    }
+  }
   const status = async (): Promise<Status> => {
     const [settings, cleanup, trim] = await Promise.all([readSettings(), readLast("cleanup"), readLast("trim")])
-    return { settings, last: { cleanup, trim }, running, dataDir, database: dbPath }
+    return { settings, last: { cleanup, trim }, running, dataDir, database: dbPath, storage: storageStats() }
   }
 
-  const log = (error: unknown) => console.error("[session-janitor]", error)
   async function run(requested: readonly Job[], trigger: RunResult["trigger"]) {
     let release: (() => void) | undefined
     try {

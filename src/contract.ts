@@ -41,7 +41,7 @@ export const RunResult = z.object({
   sessions: z.number(),
   /** Messages removed, including those of deleted sessions. */
   messages: z.number(),
-  /** Sessions skipped because they were busy, pinned with "off", or otherwise unsafe. */
+  /** Sessions or families skipped because they were busy, pinned with "off", or otherwise unsafe. */
   skipped: z.number(),
   /** Backup files written in this run. */
   backups: z.array(z.string()),
@@ -51,8 +51,19 @@ export const RunResult = z.object({
 })
 export type RunResult = z.infer<typeof RunResult>
 
+/** Database file usage. Free pages can be returned to the file system only by a manual VACUUM with the service stopped. */
+export const Storage = z.object({
+  fileBytes: z.number(),
+  walBytes: z.number(),
+  reclaimableBytes: z.number(),
+  checkedAt: z.number(),
+})
+export type Storage = z.infer<typeof Storage>
+
 export const Status = z.object({
   settings: Settings,
+  /** Null when the database could not be inspected. */
+  storage: Storage.nullable(),
   last: z.object({ cleanup: RunResult.nullable(), trim: RunResult.nullable() }),
   running: Job.nullable(),
   dataDir: z.string(),

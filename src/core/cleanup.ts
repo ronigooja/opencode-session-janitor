@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite"
 import { backupFile, backupHeader, rows, writeBackup, type BackupTables } from "./backup.ts"
-import { day, jobCounts, openDatabase, tables, unsafeSession, type JobInput } from "./db.ts"
+import { day, jobCounts, openDatabase, pause, tables, unsafeSession, type JobInput } from "./db.ts"
 import { pinnedSessions } from "./pinned.ts"
 
 type CleanupOptions = JobInput & { days: number; pinnedDays: number | null; removeSession: (input: { sessionID: string }) => Promise<void> }
@@ -58,15 +58,19 @@ export async function cleanup(options: CleanupOptions, result = jobCounts()) {
 
     const file = backupFile(options.backupDir, "cleanup", plan.pinned, options.now, id)
     result.backups.push(await writeBackup(file, plan.backup))
-    const current = inspect(db, id, await pinnedSessions(options.stateFile), options)
-    if (!current || current.skip || current.pinned !== plan.pinned || JSON.stringify(current.members) !== JSON.stringify(plan.members)) {
-      result.skipped++
-      continue
-    }
+    try {
+      const current = inspect(db, id, await pinnedSessions(options.stateFile), options)
+      if (!current || current.skip || current.pinned !== plan.pinned || JSON.stringify(current.members) !== JSON.stringify(plan.members)) {
+        result.skipped++
+        continue
+      }
 
-    await options.removeSession({ sessionID: id })
-    result.sessions += plan.members.length
-    result.messages += plan.backup.tables.session_message?.length ?? 0
+      await options.removeSession({ sessionID: id })
+      result.sessions += plan.members.length
+      result.messages += plan.backup.tables.session_message?.length ?? 0
+    } finally {
+      await pause(options.pauseMs)
+    }
   }
   return result
 }

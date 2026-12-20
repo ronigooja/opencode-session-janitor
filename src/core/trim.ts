@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite"
 import { backupFile, backupHeader, rows, writeBackup } from "./backup.ts"
-import { day, jobCounts, openDatabase, unsafeSession, type JobInput } from "./db.ts"
+import { day, jobCounts, openDatabase, pause, unsafeSession, type JobInput } from "./db.ts"
 import { pinnedSessions } from "./pinned.ts"
 
 type TrimOptions = JobInput & { days: number; pinnedDays: number | null }
@@ -93,16 +93,20 @@ export async function trim(options: TrimOptions, result = jobCounts()) {
 
       const file = backupFile(options.backupDir, "trim", pinned, options.now, id)
       result.backups.push(await writeBackup(file, plan.backup))
-      if (pinnedFamily(await pinnedSessions(options.stateFile)).has(id) !== pinned) { result.skipped++; continue }
+      try {
+        if (pinnedFamily(await pinnedSessions(options.stateFile)).has(id) !== pinned) { result.skipped++; continue }
 
-      const messages = plan.backup.tables.session_message.map(row => ({ id: String(row.id), seq: Number(row.seq), time_updated: Number(row.time_updated) }))
-      for (let offset = 0; offset < messages.length; offset += 500) {
-        const batch = messages.slice(offset, offset + 500)
-        if (!deleteBatch.immediate(id, plan.boundary, batch, cutoff)) { result.skipped++; break }
-        if (offset === 0) result.sessions++
-        result.messages += batch.length
-        // Allow the service to progress between short write transactions.
-        if (offset + batch.length < messages.length) await new Promise<void>(resolve => setImmediate(resolve))
+        const messages = plan.backup.tables.session_message.map(row => ({ id: String(row.id), seq: Number(row.seq), time_updated: Number(row.time_updated) }))
+        for (let offset = 0; offset < messages.length; offset += 500) {
+          const batch = messages.slice(offset, offset + 500)
+          if (!deleteBatch.immediate(id, plan.boundary, batch, cutoff)) { result.skipped++; break }
+          if (offset === 0) result.sessions++
+          result.messages += batch.length
+          // Allow the service to progress between short write transactions.
+          if (offset + batch.length < messages.length) await new Promise<void>(resolve => setImmediate(resolve))
+        }
+      } finally {
+        await pause(options.pauseMs)
       }
     }
   } finally {

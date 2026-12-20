@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises"
@@ -46,7 +46,7 @@ function sequences(id: string) {
   return db.query<{ seq: number }, [string]>("SELECT seq FROM session_message WHERE session_id = ? ORDER BY seq").all(id).map(row => row.seq)
 }
 function pins(...ids: string[]) { return writeFile(stateFile, JSON.stringify({ pinned: ids })) }
-function options(pinnedDays: number | null = 7) { return { dbPath, backupDir, stateFile, now, days: 7, pinnedDays } }
+function options(pinnedDays: number | null = 7) { return { dbPath, backupDir, stateFile, now, days: 7, pinnedDays, pauseMs: 0 } }
 
 test("cleanup ages whole families, honors descendant pins and skips busy members; backup restores family", async () => {
   session("stale"); session("child", "stale"); session("grandchild", "child")
@@ -190,7 +190,7 @@ test("scheduler orders manual jobs and re-reads settings and due times across in
     async set(key: string, value: unknown) { values.set(key, value); completed.push(key) },
   }
   const config = {
-    dbPath, backupDir, stateFile, dataDir: dir, lockDir: dir, storage,
+    dbPath, backupDir, stateFile, dataDir: dir, lockDir: dir, storage, pauseMs: 0,
     initialSettings: { cleanup: { pinned: { days: null } } },
     removeSession: async () => { expect(sequences("saved")).toEqual([1, 2]) },
   }
@@ -221,4 +221,47 @@ test("trim applies a root pin to the whole family", async () => {
   expect(await trim(options(null))).toMatchObject({ sessions: 0, skipped: 2 })
   await pins()
   expect(await trim(options(null))).toMatchObject({ sessions: 2, messages: 6 })
+})
+
+test("status reports free pages and missing WAL, and tolerates a missing database", async () => {
+  const statsPath = path.join(dir, "stats.db")
+  const statsDb = new Database(statsPath)
+  statsDb.exec("CREATE TABLE payload(data BLOB); INSERT INTO payload VALUES (zeroblob(100000));")
+  const makeScheduler = (database: string) => scheduler({
+    dbPath: database, backupDir, stateFile, dataDir: dir, lockDir: dir, initialSettings: {}, pauseMs: 0,
+    storage: { async get() { return undefined }, async set() {} }, removeSession: async () => {},
+  })
+  const janitor = makeScheduler(statsPath)
+  const before = (await janitor.status()).storage!
+  statsDb.exec("DELETE FROM payload")
+  statsDb.close()
+  const after = (await janitor.status()).storage!
+  expect(after.reclaimableBytes).toBeGreaterThan(before.reclaimableBytes)
+  expect(after.fileBytes).toBeGreaterThan(0)
+  expect(after.walBytes).toBe(0)
+  expect(after.checkedAt).toBeGreaterThanOrEqual(now)
+  const log = spyOn(console, "error").mockImplementation(() => {})
+  try {
+    expect((await makeScheduler(path.join(dir, "missing.db")).status()).storage).toBeNull()
+    expect(log).toHaveBeenCalledTimes(1)
+  } finally { log.mockRestore() }
+})
+
+test("cleanup and trim pause only after writing backups", async () => {
+  session("cleanup-work")
+  session("cleanup-recent", null, now)
+  const timer = spyOn(globalThis, "setTimeout")
+  try {
+    await cleanup({ ...options(), pauseMs: 1, removeSession: async ({ sessionID }) => {
+      db.query("DELETE FROM session_v2 WHERE id = ?").run(sessionID)
+    } })
+    expect(timer.mock.calls.filter(call => call[1] === 1)).toHaveLength(1)
+    timer.mockClear()
+    session("trim-work")
+    message("trim-work", 1)
+    boundary("trim-work", 2)
+    session("trim-no-work")
+    await trim({ ...options(), pauseMs: 1 })
+    expect(timer.mock.calls.filter(call => call[1] === 1)).toHaveLength(1)
+  } finally { timer.mockRestore() }
 })
